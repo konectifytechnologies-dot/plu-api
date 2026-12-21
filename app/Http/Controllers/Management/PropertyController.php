@@ -29,6 +29,10 @@ class PropertyController extends ApiController
         $this->property = $property;
     }
 
+    public function normalizeNullable(string $value) {
+        return in_array($value, ['null', '', 'undefined'], true) ? null : $value;
+    }
+
     public function index(Request $request)
     {
         try{
@@ -36,7 +40,7 @@ class PropertyController extends ApiController
             $perPage = 15;
             $perPage = min($perPage, 100); // safety cap
             $page = $request->input('page') ?? 1;
-            $searchTerm = $request->query('query') ?? null;
+            $searchTerm = $request->term ? $this->normalizeNullable($request->term ?? 'null') : null;
              $properties = $user->properties()
                             ->with([
                                 'landlord:id,email,number,name',
@@ -45,18 +49,43 @@ class PropertyController extends ApiController
                                 'units.tenancy' => function ($q) {
                                     $q->where('status', 'active'); // only active tenancies
                                 },
-                            ])->where('is_deleted', false)
+                            ])
                              ->where(function ($query) use($searchTerm){
                                     if(!is_null($searchTerm)){
                                         $query->where('name', 'LIKE', "%{$searchTerm}%");
                                     }
                             })->paginate($perPage, ['*'], 'page', $page);
-          
+
+           
          return PropertyResource::collection($properties)->response();
 
         }catch(Exception $e){
             $error = $e->getMessage();
             return $this->error($error);
+        }
+    }
+
+    public function recent(Request $request)
+    {
+        try {
+            $user = $request->user();
+            $properties = $user->properties()
+                ->with([
+                    'landlord:id,email,number,name',
+                    'agent:id,email,number,name',
+                    'units:id,property_id,name',
+                    'units.tenancy' => function ($q) {
+                        $q->where('status', 'active');
+                    },
+                ])
+                ->where('is_deleted', false)
+                ->orderByDesc('properties.created_at')
+                ->limit(6)
+                ->get();
+
+            return PropertyResource::collection($properties)->response();
+        } catch (Exception $e) {
+            return $this->error($e->getMessage());
         }
     }
 
@@ -75,6 +104,29 @@ class PropertyController extends ApiController
     }
 
     /**
+     * Return the total amount paid to a property across its payment records.
+     */
+    public function revenue(string $id)
+    {
+        try {
+            $property = Property::find($id);
+            if (!$property) {
+                return $this->notFound('Property not found');
+            }
+
+            $totalRevenue = $property->payments()->sum('amount_paid');
+
+            return $this->success([
+                'property_id' => $property->id,
+                'total_revenue' => $totalRevenue,
+            ], 'Property revenue retrieved successfully');
+        } catch (Exception $e) {
+            Log::error($e->getMessage());
+            return $this->error($e->getMessage());
+        }
+    }
+
+    /**
      * Show the form for creating a new resource.
      */
      public function create(Request $request)
@@ -82,12 +134,12 @@ class PropertyController extends ApiController
         try{
             $request->validate([
             'name'        => ['required', 'string', 'max:255'],
-            'picture'     => ['nullable', 'image'],
+            'picture'     => ['nullable', 'string'],
             'units'        => ['required', 'integer'],
             'location'=>['nullable', 'string'],
             'water_cost'=>['nullable', 'integer'],
             'property_type'=>['nullable', 'string'],
-            'deposit_required'=>['nullable', 'string'],
+            'deposit_required'=>['nullable', 'boolean'],
             'rent_due_date'=>['nullable', 'integer'],
             'landlord_id' => ['nullable', 'exists:users,id'],
         ]);
@@ -98,33 +150,15 @@ class PropertyController extends ApiController
 
         DB::transaction(function () use ($user, $request, &$response) {
             $isAgent = $user->role == 'agent';
-            $imageUrl = null;
-            
-            if ($request->hasFile('picture')) {
-                try{
-                    $file = $request->file('picture');
-                    $extension = $file->getClientOriginalExtension();
-                    $name = $file->getClientOriginalName();
-                    $filename = Str::random(8) . '.' . $extension;
-                    $folderPath = 'developers/';
 
-                    $path =  Storage::disk('s3')->putFileAs($folderPath, $file, $filename);
-                    $imageUrl = 'developers/'.$filename;
-                }catch(Exception $e){
-                    $error = $e->getMessage();
-                    return $this->error($error);
-                }
-                
-            }
-            
             $property = Property::create([
                 'name'    => $request->name,
-                'picture'=>$imageUrl ?? null,
+                'picture'=>$request->picture ?? null,
                 'number_of_units'=>intVal($request->units) ?? 0,
                 'location'=>$request->location ?? null,
                 'water_unit_cost'=>intval($request->water_cost) ?? null,
                 'property_type'=>$request->property_type ?? 'residential',
-                'deposit_required'=>filter_var($request->deposit_required, FILTER_VALIDATE_BOOL) ?? true,
+                'deposit_required'=>$request->deposit_required ? filter_var($request->deposit_required, FILTER_VALIDATE_BOOL) : true,
                 'rent_due_date'=>intVal($request->rent_due_date ) ?? 5
             ]);
            
@@ -187,7 +221,7 @@ class PropertyController extends ApiController
         try{
             $request->validate([
                 'name'        => ['required', 'string', 'max:255'],
-                'picture'     => ['nullable', 'image', 'max:2048'],
+                'picture'     => ['nullable', 'string'],
                 'units'        => ['required', 'integer'],
                 'location'=>['nullable', 'string'],
                 'water_cost'=>['nullable', 'integer'],
@@ -199,31 +233,15 @@ class PropertyController extends ApiController
             if(!$property){
                 return $this->notFound('Property not found');
             }
-            $imageUrl = $property->picture;
-            if ($request->hasFile('picture')) {
-                try{
-                    $file = $request->file('picture');
-                    $extension = $file->getClientOriginalExtension();
-                    $filename = Str::random(8) . '.' . $extension;
-                    $folderPath = 'plu/';
-
-                    $path =  Storage::disk('s3')->putFileAs($folderPath, $file, $filename);
-                    $imageUrl = 'plu/'.$filename;
-                }catch(Exception $e){
-                    $error = $e->getMessage();
-                    return $this->error($error);
-                }
-                
-            }
             $property->update([
                 'name'    => $request->name,
-                'picture'=>$imageUrl ?? null,
+                'picture'=>$request->picture ?? $property->picture,
                 'number_of_units'=>intVal($request->units) ?? 0,
                 'location'=>$request->location ?? null,
-                'water_unit_cost'=>intval($request->water_cost) ?? null,
+                'water_unit_cost'=>intval($request->water_cost) ?? $property->water_unit_cost,
                 'property_type'=>$request->property_type ?? 'residential',
                 'deposit_required'=>filter_var($request->deposit_required, FILTER_VALIDATE_BOOL) ?? true,
-                'rent_due_date'=>intVal($request->rent_due_date ) ?? 5
+                'rent_due_date'=>intVal($request->rent_due_date ) ?? $property->rent_due_date
             ]);
             return $this->success($property->fresh(), 'Property Updated succeffully');
         }catch(Exception $e){
@@ -245,13 +263,16 @@ class PropertyController extends ApiController
     /**
      * Remove the specified resource from storage.
      */
-    public function destroy(Property $property, Request $request)
+    public function destroy( string $id)
     {
         try{
-            $data = $request->validate(['ids'=>['required', 'array']]);
-            $ids = Arr::flatten($data['ids']);
-            $property->whereIn('id', $ids)->update(['is_deleted'=>true]);
-            return $this->success(null, 'Properties deleted');
+            
+            $item = Property::find($id);
+            if(!$item){
+                return $this->notFound('Property not found');
+            }
+            $item->delete();
+            return $this->success($id, 'Properties deleted');
 
         }catch(Exception $e){
             $error = $e->getMessage();

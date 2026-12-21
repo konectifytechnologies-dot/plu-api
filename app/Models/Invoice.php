@@ -19,7 +19,8 @@ class Invoice extends Model
         'invoice_number',
         'status',
         'invoice_url',
-        'due_date'
+        'due_date',
+        'user_id'
     ];
 
     public function reminders()
@@ -35,6 +36,11 @@ class Invoice extends Model
     public function property()
     {
         return $this->belongsTo(Property::class);
+    }
+
+    public function user()
+    {
+        return $this->belongsTo(User::class);
     }
 
     protected function casts(): mixed 

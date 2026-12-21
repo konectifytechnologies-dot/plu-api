@@ -27,8 +27,10 @@ class Payment extends Model
         'description',
         'amount_due',
         'amount_paid',
+        'items',
         'balance',
-        'year'
+        'year',
+        'items'
     ];
 
     public function user()
@@ -63,6 +65,11 @@ class Payment extends Model
         static::saving(function ($payment) {
            $payment->balance = max(0,(float) $payment->amount_due - (float) $payment->amount_paid);
         });
+    }
+
+    protected function casts(): array
+    {
+        return ['items' => 'array'];
     }
 
 }

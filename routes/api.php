@@ -4,6 +4,7 @@ include('mpesaRoutes.php');
 use App\Http\Controllers\Auth\AuthController;
 use App\Http\Controllers\Auth\LoginController;
 use App\Http\Controllers\Auth\RegisterController;
+use App\Http\Controllers\ImageUploadController;
 use Illuminate\Support\Facades\Route;
 
 Route::middleware('throttle:auth')->group(function () {
@@ -19,6 +20,11 @@ Route::middleware(['auth:sanctum', 'throttle:authenticated'])->group(function ()
     Route::patch('/user/{id}', [AuthController::class, 'editUser']);
     Route::post('/landlord', [AuthController::class, 'addLandlord']);
     Route::get('/landlords', [AuthController::class, 'landlords']);
+    Route::get('/recent/landlords', [AuthController::class, 'recentLandlords']);
+    Route::get('/tenants', [AuthController::class, 'tenants']);
+    Route::delete('/user/{id}', [AuthController::class, 'destroy']);
+
+    Route::post('file', [ImageUploadController::class, 'upload']);
     
 });
 

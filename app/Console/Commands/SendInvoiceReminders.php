@@ -2,14 +2,12 @@
 
 namespace App\Console\Commands;
 
-use App\Mail\PaymentReminderEmail;
 use App\Models\Invoice;
 use App\Models\PaymentReminder;
+use App\Services\SMSService;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
-use Illuminate\Support\Facades\Mail;
 use Illuminate\Support\Str;
-use Resend\Laravel\Facades\Resend;
 
 
 class SendInvoiceReminders extends Command
@@ -31,12 +29,12 @@ class SendInvoiceReminders extends Command
     /**
      * Execute the console command.
      */
-    public function handle()
+    public function handle(SMSService $smsService)
     {
-         $today = Carbon::parse('2026-02-27'); //now()->startOfDay();
+         $today = now()->startOfDay();
          $reminders = [];
-         Invoice::with('reminders')->where('status', 'pending')
-                  ->chunkById(100, function ($invoices) use ($today, &$reminders) {
+         Invoice::with(['reminders', 'user'])->where('status', 'pending')
+                  ->chunkById(100, function ($invoices) use ($today, &$reminders, $smsService) {
                         foreach ($invoices as $invoice){
                             $daysUntilDue = $today->diffInDays($invoice->due_date, false);
                             $reminderType = match ((int) $daysUntilDue) {
@@ -52,15 +50,29 @@ class SendInvoiceReminders extends Command
                                         ->where('type', $reminderType)
                                         ->exists();
                             if ($alreadySent) {
-                                $this->info($alreadySent, );
                                 continue;
                             }
-                            $sent = Resend::emails()->send([
-                                        'from' => 'Disqav <shops@disqav.com>',
-                                        'to' => $invoice->invoice_reminder_data['email'],
-                                        'subject' => 'Rent Payment Reminder',
-                                        'html' => (new PaymentReminderEmail($invoice->invoice_reminder_data))->render(),
-                                    ]);
+
+                            $reminderData = $invoice->invoice_reminder_data ?? [];
+                            $phoneNumber = $reminderData['number'] ?? $invoice->user?->number;
+                            if (!$phoneNumber) {
+                                $this->warn("Skipping invoice {$invoice->invoice_number}: tenant phone number is missing.");
+                                continue;
+                            }
+
+                            $name = $reminderData['name'] ?? $invoice->user?->name ?? 'Tenant';
+                            $dueDate = Carbon::parse($invoice->due_date)->format('d M Y');
+                            $invoiceUrl = $reminderData['url'] ?? $invoice->invoice_url;
+                            $message = "Hello {$name}, this is a reminder that your rent is due on {$dueDate}. "
+                                . "Please pay using {$invoiceUrl}.";
+
+                            try {
+                                $smsService->sendSms((string) $phoneNumber, $message);
+                            } catch (\Throwable $exception) {
+                                $this->error("Failed to send reminder for invoice {$invoice->invoice_number}: {$exception->getMessage()}");
+                                continue;
+                            }
+
                             $reminders[] = [
                                 'id'=>Str::ulid(),
                                 'invoice_id'=>$invoice->id,
@@ -72,7 +84,7 @@ class SendInvoiceReminders extends Command
                         }
             });
             PaymentReminder::insert($reminders);
-            $this->info('Monthly invoices generated', );
+            $this->info('Invoice reminders processed.');
             return Command::SUCCESS;
     }
 }

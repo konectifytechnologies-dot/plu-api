@@ -17,7 +17,8 @@ class RepairItem extends Model
         'name',
         'description',
         'cost',
-        'repair_id'
+        'repair_id',
+        'quantity'
     ];
 
     public function repair()

@@ -22,6 +22,7 @@ class UnitResource extends JsonResource
             'property'=>$this->property?->name,
             'service_charge'=>$this->property?->service_charge,
             'rent'=>$this->property?->has_service_charge ? ($this->rent * $this->property?->service_charge) : $this->rent,
+            'status'=>is_null($this->tenancy) ? 'vacant' : 'occupied',
             'tenant'=>!is_null($this->tenancy) ? $this->getTenant($this->tenancy?->user) : 'Un-occupied',
         ];
     }

@@ -9,8 +9,9 @@ use App\Models\AdditionalCost;
 use App\Models\Invoice;
 use App\Models\Payment;
 use App\Models\Property;
+use App\Models\Tenancy;
 use App\Queries\AppQuery;
-use App\Services\MpesaService;
+//use App\Services\MpesaService;
 use App\Services\SMSService;
 use Carbon\Carbon;
 use Exception;
@@ -19,36 +20,14 @@ use Illuminate\Support\Str;
 
 class PaymentController extends ApiController
 {
-    protected MpesaService $mpesa;
-    protected SMSService $sms;
+    
 
-    public function __construct(MpesaService $mpesa, SMSService $sms)
+    public function __construct()
     {
-        $this->mpesa = $mpesa;
-        $this->sms = $sms;
+        
     }
 
-    public function getAccessToken()
-    {
-        $token = $this->mpesa->getAccessToken();
-        return response(['token', $token]);
-    }
-
-    public function stkPush(Request $request)
-    {
-        $request->validate([
-            'number'=> ['required', 'string'],
-            'amount'=>['required', 'integer']
-        ]);
-        $number = formatKenyanPhone($request->number);
-        $body = $this->mpesa->initiateSTK($number, $request->amount);
-        return response($body);
-    }
-
-    public function smsid(){
-        $body = $this->mpesa->getAccessToken();
-        return response($body); 
-    }
+   
 
     public function payments(Request $request)
     {
@@ -56,7 +35,9 @@ class PaymentController extends ApiController
             $user = $request->user();
             $page = $request->input('page') ?? 1;
             $searchTerm = $request->input('query') ?? null;
-            $year = intval($request->input('year')) ?? Carbon::now()->year;
+            $year = $request->filled('year')
+                ? (int) $request->input('year')
+                : (int) Carbon::now()->year;
             $month = $request->input('month') ?? null;
             $perPage = 15;
             $isTenant = $user->role == 'tenant';
@@ -91,6 +72,7 @@ class PaymentController extends ApiController
                                         });
                                     }
                                 })->paginate($perPage, ['*'], 'page', $page);
+            
             return PaymentResource::collection($payments)->response();
 
 
@@ -100,42 +82,85 @@ class PaymentController extends ApiController
         }
     }
 
+    public function showPayment(string $id)
+    {
+        try {
+            $payment = Payment::with(['property', 'user', 'tenancy'])->find($id);
+            if (!$payment) {
+                return $this->notFound('Payment not found');
+            }
+
+            return (new PaymentResource($payment))->response();
+        } catch (Exception $e) {
+            return $this->error($e->getMessage());
+        }
+    }
+
     public function payment(Request $request)
     {
         try{
-            $request->validate([
+            $data = $request->validate([
                 'property_id'=>['required', 'string', 'exists:properties,id'],
                 'user_id'=> ['required', 'string', 'exists:users,id'],
                 'tenancy_id'=>['required', 'string', 'exists:tenancies,id'],
+                'cost_id'=>['nullable', 'string', 'exists:additional_costs,id'],
+                'payment_for'=>['nullable', 'string'],
                 'payment_method'=>['nullable', 'string'],
-                'date'=>['nullable', 'string'],
-                'costs'=>['required', 'array']
+                'reference_code'=>['nullable', 'string'],
+                'description'=>['nullable', 'string'],
+                'date'=>['nullable', 'date'],
+                'amount'=>['required', 'integer', 'min:0'],
             ]);
-            $costs = $request->costs;
-            $year = Carbon::now()->year;
-            $payments = array_map(
-            fn($cost, $index) => [
-                'id'=>Str::ulid(),
-                'property_id'=>$request->property_id,
-                'user_id'=>$request->user_id,
-                'tenancy_id'=>$request->tenancy_id,
-                'cost_id'=> $cost['title'] == 'rent' ? null : $cost['id'],
-                'payment_method'=>$request->payment_method,
-                'reference_code'=>$cost['reference_code'] ?? null,
-                'date'=>$request->date,
-                'description'=>$cost['description'] ?? null,
-                'payment_type'=>$cost['title'],
-                'amount_due'=>$cost['cost'],
-                'amount_paid'=>$cost['amount_paid'],
-                'balance'=>max(0,(float) $cost['cost'] - (float) $cost['amount_paid']),
-                'created_at'=>now(),
-                'updated_at'=>now(),
-                'year'=>$year
-            ],$costs, array_keys($costs)
-            );
-            Payment::insert($payments);
 
-            return $this->success($payments, 'Payment added successfully');
+            $property = Property::find($data['property_id']);
+            $tenancy = Tenancy::with('unit')->find($data['tenancy_id']);
+
+            if (!$tenancy || $tenancy->property_id !== $property->id) {
+                return $this->error('The tenancy does not belong to this property');
+            }
+            if ($tenancy->user_id !== $data['user_id']) {
+                return $this->error('The user does not belong to this tenancy');
+            }
+
+            $paymentFor = $data['payment_for'] ?? null;
+            if (strtolower((string) $paymentFor) === 'rent') {
+                // Rent is stored on the tenancy's unit, not on the property.
+                $amountDue = $tenancy->unit?->rent;
+                if ($amountDue === null) {
+                    return $this->error('Rent could not be found for this tenancy unit');
+                }
+                $costId = null;
+            } else {
+                if (empty($data['cost_id'])) {
+                    return $this->error('cost_id is required for non-rent payments');
+                }
+
+                $cost = AdditionalCost::find($data['cost_id']);
+                if (!$cost || $cost->property_id !== $property->id) {
+                    return $this->error('The cost does not belong to this property');
+                }
+                $amountDue = $cost->cost;
+                $costId = $cost->id;
+            }
+
+            $amountPaid = (int) ($data['amount']);
+            $payment = Payment::create([
+                'property_id' => $property->id,
+                'user_id' => $data['user_id'],
+                'tenancy_id' => $tenancy->id,
+                'cost_id' => $costId,
+                'payment_method' => $data['payment_method'] ?? null,
+                'reference_code' => $data['reference_code'] ?? null,
+                'description' => $data['description'] ?? null,
+                'date' => $data['date'] ?? Carbon::now()->toDateString(),
+                'payment_type' => $paymentFor ?? 'cost',
+                'amount_due' => $amountDue,
+                'amount_paid' => $amountPaid,
+                'balance' => max(0, (float) $amountDue - $amountPaid),
+                'year' => Carbon::now()->year,
+            ]);
+
+            return $this->success($payment, 'Payment added successfully');
 
 
         }catch(Exception $e){

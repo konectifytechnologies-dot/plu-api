@@ -6,6 +6,7 @@ use App\Http\Controllers\Api\ApiController;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\TenantResource;
 use App\Http\Resources\UnitResource;
+use App\Jobs\SendTenantWelcomeSms;
 use App\Models\Property;
 use App\Models\Tenancy;
 use App\Models\Unit;
@@ -28,6 +29,27 @@ class UnitController extends ApiController
     {
         $this->property = $property;
         $this->invoice = $invoice;
+    }
+
+    private function formatKenyanPhoneNumber(string $phoneNumber): string
+    {
+        $phoneNumber = trim($phoneNumber);
+        if (preg_match('/^\+254[17]\d{8}$/', $phoneNumber)) {
+            return $phoneNumber;
+        }
+
+        $digits = preg_replace('/\D+/', '', $phoneNumber);
+        if (preg_match('/^0([17]\d{8})$/', $digits, $matches)) {
+            return '+254' . $matches[1];
+        }
+        if (preg_match('/^254([17]\d{8})$/', $digits, $matches)) {
+            return '+254' . $matches[1];
+        }
+        if (preg_match('/^([17]\d{8})$/', $digits, $matches)) {
+            return '+254' . $matches[1];
+        }
+        return $phoneNumber;
+        //throw new \\InvalidArgumentException('Invalid Kenyan phone number');
     }
     public function tenants(Request $request)
     {
@@ -109,6 +131,21 @@ class UnitController extends ApiController
         }
     }
 
+    public function vacantPropertyUnits(string $id)
+    {
+        try {
+            $items = Unit::with('property:id,name')
+                ->where('property_id', $id)
+                ->whereDoesntHave('tenancy')
+                ->get();
+
+            $units = UnitResource::collection($items);
+            return response($units, 200);
+        } catch (Exception $e) {
+            return $this->error($e->getMessage());
+        }
+    }
+
     /**
      * Show the form for creating a new resource.
      */
@@ -166,15 +203,28 @@ class UnitController extends ApiController
                 ]);
                 $response = $user;
                 $tenancy = $this->property->createTenancy($user, $data['property_id'], $data['unit_id']);
-                $invoice =  $this->invoice->createInvoice($property, $unit, true);
+                $invoice =  $this->invoice->createInvoice($property, $user->id, $unit, true);
                 if($tenancy['errors']){
                     $errors = $tenancy['errors'];
                 }
-                $response = ['tenancy'=>$tenancy, 'invoice'=>$invoice];
+                $phoneNumber = $this->formatKenyanPhoneNumber($user->number);
+                if (($tenancy ?? null) instanceof Tenancy) {
+                    $phoneNumber = $this->formatKenyanPhoneNumber($user->number);
+                    SendTenantWelcomeSms::dispatch(
+                        $user->name,
+                        $property->name,
+                        $unit->name,
+                        $phoneNumber,
+                    );
+                }
+                $response = ['tenancy'=>$tenancy, 'invoice'=>$phoneNumber];
             }); 
             if(!is_null($errors)){
                 return $this->error($errors['error']);
             }
+
+            
+
             return $this->success($response, 'Tenant Created Successfully');
 
         }catch(Exception $e){
@@ -224,11 +274,15 @@ class UnitController extends ApiController
                 'number'=>['required', 'string'],
             ]); 
             $user = User::find($id);
-                $user->update([
-                    'name'=>$data['name'],
-                    'email'=>$data['email'],
-                    'number'=>$data['number']
-                ]);
+            if(!$user){
+                //return $this->notFound('User not found');
+                return response(['user'=>$id]);
+            }
+            $user->update([
+                'name'=>$data['name'],
+                'email'=>$data['email'],
+                'number'=>$data['number']
+            ]);
             return $this->success($user->fresh(), 'Tenant Updated');
 
 
@@ -267,6 +321,33 @@ class UnitController extends ApiController
         }catch(Exception $e){
             $error = $e->getMessage();
             return $this->error($error);
+        }
+    }
+
+    public function vacateUnitTenant(Request $request, string $id)
+    {
+        try {
+            if ($request->user()->role === 'tenant') {
+                return $this->unauthorized('Cannot vacate tenant');
+            }
+
+            $tenancy = Tenancy::where('unit_id', $id)
+                ->where('status', 'active')
+                ->first();
+
+            if (!$tenancy) {
+                return $this->notFound('No active tenant found for this unit');
+            }
+
+            DB::transaction(function () use ($tenancy) {
+                $tenant = User::find($tenancy->user_id);
+                $tenancy->delete();
+                $tenant?->delete();
+            });
+
+            return $this->success(null, 'Tenant vacated from unit');
+        } catch (Exception $e) {
+            return $this->error($e->getMessage());
         }
     }
 }

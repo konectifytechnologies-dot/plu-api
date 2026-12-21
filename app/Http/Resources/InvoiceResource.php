@@ -33,7 +33,8 @@ class InvoiceResource extends JsonResource
                 return number_format($total); // 11,150
             }),
             'agent'=>$this->property?->agent?->first() ?? null,
-            'property'=>$this->property?->name
+            'property'=>$this->property?->name,
+            'user_name'=>$this->user?->name
         ];
     }
 }

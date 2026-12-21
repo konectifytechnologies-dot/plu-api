@@ -1,112 +1,113 @@
-<?php 
+<?php
 
 namespace App\Services;
 
 use App\Models\MpesaResponse;
 use Carbon\Carbon;
-use Exception;
-use GuzzleHttp\Client;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use RuntimeException;
 
-class MpesaService 
+class MpesaService
 {
-    protected string $baseUrl;
+    private const SANDBOX_URL = 'https://sandbox.safaricom.co.ke';
+
     protected string $consumerKey;
     protected string $consumerSecret;
     protected string $shortcode;
     protected string $passkey;
     protected string $callbackUrl;
 
-     public function __construct()
+    public function __construct()
     {
-        $this->baseUrl        = config('mpesa.base_url');
-        $this->consumerKey   = config('mpesa.consumer_key');
-        $this->consumerSecret= config('mpesa.consumer_secret');
-        $this->shortcode     = config('mpesa.shortcode');
-        $this->passkey       = config('mpesa.passkey');
-        $this->callbackUrl   = config('mpesa.callback_url');
+        $this->consumerKey =(string) config('mpesa.consumer_key');
+        $this->consumerSecret = (string) config('mpesa.consumer_secret');
+        $this->shortcode = (string) config('mpesa.shortcode');
+        $this->passkey = (string) config('mpesa.passkey');
+        $this->callbackUrl = (string) config('mpesa.callback_url');
     }
 
-    
-
-    public function getAccessToken()
+    public function getAccessToken(): string
     {
-        try{
-            $client = new Client();
-            $url = 'https://sandbox.safaricom.co.ke/oauth/v1/generate?grant_type=client_credentials';
-            $authToken = base64_encode("{$this->consumerKey}:{$this->consumerSecret}");
+        $response = Http::withBasicAuth($this->consumerKey, $this->consumerSecret)
+            ->acceptJson()
+            ->get(self::SANDBOX_URL . '/oauth/v1/generate?grant_type=client_credentials');
 
-
-            $headers = ['Authorization' => 'Basic ' . $authToken];
-
-            $response = $client->get($url, ['headers' => $headers, 'verify'  => false]);
-            
-            $responseBody = json_decode($response->getBody(), true);
-            $res =  [
-                'access_token' => $responseBody['access_token'],
-                'expires_in' => $responseBody['expires_in']
-            ];
-            return $res['access_token'];
-        }catch(Exception $e){
-            $response = ['error'=>$e->getMessage(), 'code'=>3];
-            return response ($response, 500);
+        $response->throw();
+        $token = $response->json('access_token');
+        if (!is_string($token) || $token === '') {
+            throw new RuntimeException('M-Pesa access token was not returned.');
         }
 
+        return $token;
     }
 
-    public function initiateSTK(string $number, int $amount=1)
+    public function initiateSTK(string $number, int $amount = 1, string $accountReference = 'Rent', string $description = 'PLU'): array
     {
-        try{
-            $url = 'https://sandbox.safaricom.co.ke/mpesa/stkpush/v1/processrequest';
-            $accessToken = $this->getAccessToken();
-            $timestamp = Carbon::now('Africa/Nairobi')->format('YmdHis');
-            $password = base64_encode($this->shortcode . $this->passkey . $timestamp);
+        $timestamp = Carbon::now('Africa/Nairobi')->format('YmdHis');
+        $password = base64_encode($this->shortcode . $this->passkey . $timestamp);
 
-            if(!$accessToken){
-                return response(['error'=>'access token not valid', 'code'=>3]);
+        try {
+            $response = Http::withToken($this->getAccessToken())
+                ->acceptJson()
+                ->post(self::SANDBOX_URL . '/mpesa/stkpush/v1/processrequest', [
+                    'BusinessShortCode' => $this->shortcode,
+                    'Password' => $password,
+                    'Timestamp' => $timestamp,
+                    'TransactionType' => 'CustomerPayBillOnline',
+                    'Amount' => 1,//$amount,
+                    'PartyA' => $number,
+                    'PartyB' => $this->shortcode,
+                    'PhoneNumber' => $number,
+                    'CallBackURL' => $this->callbackUrl,
+                    'AccountReference' => $accountReference,
+                    'TransactionDesc' => $description,
+                ]);
+
+            Log::info('M-Pesa STK push response', [
+                'status' => $response->status(),
+                'body' => $response->body(),
+            ]);
+
+            $response->throw();
+            $body = $response->json();
+
+            if (($body['ResponseCode'] ?? null) === '0') {
+                MpesaResponse::create([
+                    'MerchantRequestID' => $body['MerchantRequestID'] ?? null,
+                    'CheckoutRequestID' => $body['CheckoutRequestID'] ?? null,
+                    'ResponseCode' => $body['ResponseCode'],
+                    'ResponseDescription' => $body['ResponseDescription'] ?? null,
+                    'CustomerMessage' => $body['CustomerMessage'] ?? null,
+                    'amount'=>$amount
+                ]);
             }
 
+            return $body;
+        } catch (\Throwable $e) {
+            Log::error('M-Pesa STK push failed', [
+                'error' => $e->getMessage(),
+                'response_body' => isset($response) ? $response->body() : null,
+            ]);
+            return ['error' => $e->getMessage(), 'code' => 3];
+        }
+    }
 
-            $requestHeaders = [
-                'Content-Type: application/json',
-                'Authorization: Bearer ' . $accessToken,
-            ];
+    public function querySTK(string $checkoutRequestId): array
+    {
+        $timestamp = Carbon::now('Africa/Nairobi')->format('YmdHis');
+        $password = base64_encode($this->shortcode . $this->passkey . $timestamp);
 
-            $data = [
+        $response = Http::withToken($this->getAccessToken())
+            ->acceptJson()
+            ->post(self::SANDBOX_URL . '/mpesa/stkpushquery/v1/query', [
                 'BusinessShortCode' => $this->shortcode,
                 'Password' => $password,
                 'Timestamp' => $timestamp,
-                'TransactionType' => 'CustomerPayBillOnline',
-                'Amount' => $amount,
-                'PartyA' => $number,
-                'PartyB' => $this->shortcode,
-                'PhoneNumber' => $number,
-                'CallBackURL' => 'https://d0b6-102-215-12-253.ngrok-free.app/api/mpesa/confirm',
-                'AccountReference' => 'Rent',
-                'TransactionDesc' => 'PLU'
-            ];
-            $response = Http::withToken($accessToken)->post($url, $data);
-            if($response->failed()){
-                return ['error'=> $response->body()];
-            }
-            $responseBody = $response->json();
-            if($responseBody['ResponseCode'] === '0'){
-                $newMpesaResponse = MpesaResponse::create([
-                    "MerchantRequestID"=>$responseBody['MerchantRequestID'],
-                    "CheckoutRequestID"=>$responseBody['CheckoutRequestID'],
-                    "ResponseCode"=>$responseBody['ResponseCode'],
-                    "ResponseDescription"=>$responseBody['ResponseDescription'],
-                    "CustomerMessage"=>$responseBody['CustomerMessage'],
-                ]);
-            }
-            return $responseBody;
+                'CheckoutRequestID' => $checkoutRequestId,
+            ]);
 
-        }catch(Exception $e){
-            $response = ['error'=>$e->getMessage(), 'code'=>3];
-            Log::info('error', $response);
-            return response ($response, 500);
-        }
+        $response->throw();
+        return $response->json() ?? [];
     }
-
 }

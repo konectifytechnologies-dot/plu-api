@@ -14,10 +14,13 @@ class PropertyResource extends JsonResource
      */
     public function toArray(Request $request): array
     {
+        $landlord = $this->relationLoaded('landlord') ? $this->landlord->first() : null;
+        $agent = $this->relationLoaded('agent') ? $this->agent->first() : null;
+
         return [
             'id' => $this->id,
             'name'=>$this->name,
-            'picture'=>!is_null($this->picture) ? 'https://disqav.s3.eu-west-1.amazonaws.com/'.$this->picture : 'https://disqav.s3.eu-west-1.amazonaws.com/disqav/placeholder.png',
+            'picture'=>$this->picture ?? null,
             'units' => $this->number_of_units ?? 0,
             'occupied_units'=>$this->occupiedUnits($this->whenLoaded('units') ?? []) ?? 0,
             'vacant_units'=>$this->number_of_units - $this->occupiedUnits($this->whenLoaded('units') ?? []) ?? 0,
@@ -26,9 +29,9 @@ class PropertyResource extends JsonResource
             'property_type'=>$this->property_type ?? 'residential',
             'deposit_required'=>$this->deposit_required ?? true,
             'rent_due_date'=>$this->rent_due_date ?? 5,
-            'landlord_id'=>!empty($this->whenLoaded('landlord')) ? $this->landlord?->first()->id : null,
-            'landlord'=>!empty($this->whenLoaded('landlord')) ? $this->getlandlord($this->landlord?->first()) : null,
-            'agent'=>!empty($this->whenLoaded('agent')) ? $this->getagent($this->agent?->first()): null,
+            'landlord_id' => $landlord?->id,
+            'landlord' => $this->getlandlord($landlord),
+            'agent' => $this->getagent($agent),
            
         ];
 
@@ -36,11 +39,11 @@ class PropertyResource extends JsonResource
 
     protected function getlandlord($landlord)
     {
-        return $landlord->name;
+        return $landlord?->name;
     }
 
     protected function getagent($agent){
-        return $agent->name;
+        return $agent?->name;
     }
 
     protected  function occupiedUnits($units):int

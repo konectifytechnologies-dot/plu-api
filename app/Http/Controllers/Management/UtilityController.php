@@ -49,6 +49,34 @@ class UtilityController extends ApiController
         }
      }
 
+    public function showRepair(Request $request, string $id)
+    {
+        try {
+            $user = $request->user();
+            $properties = $user->role === 'agent'
+                ? $user->agentProperties
+                : $user->landlordProperties;
+
+            $repair = Repair::with([
+                'repairitems',
+                'property:id,name',
+                'unit:id,name',
+            ])
+                ->whereIn('property_id', $properties->pluck('id'))
+                ->find($id);
+
+            if (!$repair) {
+                return $this->notFound('Repair not found');
+            }
+
+            return (new RepairResource($repair))->response();
+        } catch (Exception $e) {
+            $response = ['error' => $e->getMessage(), 'code' => 3];
+            Log::info($e->getMessage());
+            return response($response, 500);
+        }
+    }
+
     /**
      * Show the form for creating a new resource.
      */
@@ -106,8 +134,12 @@ class UtilityController extends ApiController
      */
     public function index(Request $request, string $id)
     {
+        $validated = $request->validate([
+            'month' => ['sometimes', 'integer', 'between:1,12'],
+        ]);
+
         try{
-            $month = Carbon::parse($request->month)->month ?? Carbon::now()->month;
+            $month = (int) ($validated['month'] ?? Carbon::now()->month);
             $year = $request->input('year') ?? $year = Carbon::now()->year;
             $page = $request->input('page') ?? 1;
            
@@ -147,50 +179,17 @@ class UtilityController extends ApiController
                 'property_id'=>['required', 'string'],
                 'unit_id'=>['nullable', 'string'],
                 'cost'=>['nullable', 'integer'],
-                'items'=>['nullable', 'array']
             ]);
-            $response = [];
-            DB::transaction(function () use ($request, &$response) {
-                $repair = Repair::create([
-                    'description'=>$request->description,
-                    'property_id'=>$request->property_id,
-                    'unit_id'=>$request->unit_id,
-                    'repair_cost'=>$request->cost,
-                    
-                    
-                ]);
-                $items = $request->items ?? null; 
-                $repairItems = [];
-                if(!is_null($items)){
-                    /*foreach($items as $item){
-                        $repairItems[] = [
-                            'id'=>Str::ulid(),
-                            'name'=>$item['title'] ?? null,
-                            'cost'=>$item['price'] ?? 0,
-                            'repair_id'=>$repair->id
+            $add = Repair::create([
+                'description'=>$request->description,
+                'property_id'=>$request->property_id,
+                'unit_id'=>$request->unit_id,
+                'repair_cost'=>(int) $request->cost ?? 0
+            ]);
 
-                        ];
-                    }*/
-                    $repairItems = array_map(
-                        fn($item, $index) => [
-                            'id'=>Str::ulid(),
-                            'name'=>$item['title'],
-                            'cost'=>$item['price'],
-                            'repair_id'=>$repair->id,
-                            'created_at'=>now(),
-                            'updated_at'=>now()
-                        
-                        ],$items, array_keys($items)
-                    );
-                    RepairItem::insert($repairItems);
-                }
-                $response = ['repair'=>$repair, 'is_null'=>$repairItems];
-
-            });
                 
                
-            
-            return $this->success($response, 'success');
+            return $this->success($add, 'success');
             
 
         }catch (Exception $e) {
@@ -199,9 +198,96 @@ class UtilityController extends ApiController
         }
     }
 
-    /**
-     * Show the form for editing the specified resource.
-     */
+    public function addRepairItem(Request $request, string $id)
+    {
+        try{
+            $validated = $request->validate([
+                'name' => ['required', 'string', 'max:255'],
+                'description' => ['nullable', 'string'],
+                'cost' => ['required', 'numeric', 'min:0'],
+                'quantity' => ['sometimes', 'integer', 'min:1'],
+            ]);
+
+            $repair = Repair::find($id);
+            if (!$repair) {
+                return $this->notFound('Repair not found');
+            }
+
+            $repairItem = $repair->repairitems()->create($validated + [
+                'quantity' => 1,
+            ]);
+
+            return $this->success($repairItem, 'Repair item added successfully');
+        }catch (Exception $e) {
+            $response = ['error' => $e->getMessage(), 'code' => 3];
+            return response($response, 500);
+        }
+    }
+
+    public function editRepair(Request $request, string $id)
+    {
+        try {
+            $validated = $request->validate([
+                'description' => ['sometimes', 'required', 'string'],
+                'property_id' => ['sometimes', 'required', 'string', 'exists:properties,id'],
+                'unit_id' => ['sometimes', 'nullable', 'string', 'exists:units,id'],
+                'cost' => ['sometimes', 'nullable', 'numeric', 'min:0'],
+            ]);
+
+            if (empty($validated)) {
+                return $this->error('Provide at least one field to update');
+            }
+
+            $repair = Repair::find($id);
+            if (!$repair) {
+                return $this->notFound('Repair not found');
+            }
+
+            if (array_key_exists('cost', $validated)) {
+                $validated['repair_cost'] = $validated['cost'] ?? 0;
+                unset($validated['cost']);
+            }
+
+            $repair->update($validated);
+
+            return $this->success($repair->fresh(), 'Repair updated successfully');
+        } catch (Exception $e) {
+            $response = ['error' => $e->getMessage(), 'code' => 3];
+            Log::info($e->getMessage());
+            return response($response, 500);
+        }
+    }
+
+    public function editRepairItem(Request $request, string $id)
+    {
+        try {
+            $validated = $request->validate([
+                'name' => ['sometimes', 'required', 'string', 'max:255'],
+                'description' => ['sometimes', 'nullable', 'string'],
+                'cost' => ['sometimes', 'required', 'numeric', 'min:0'],
+                'quantity' => ['sometimes', 'required', 'integer', 'min:1'],
+            ]);
+
+            if (empty($validated)) {
+                return $this->error('Provide at least one field to update');
+            }
+
+            $repairItem = RepairItem::find($id);
+            if (!$repairItem) {
+                return $this->notFound('Repair item not found');
+            }
+
+            $repairItem->update($validated);
+
+            return $this->success($repairItem->fresh(), 'Repair item updated successfully');
+        } catch (Exception $e) {
+            $response = ['error' => $e->getMessage(), 'code' => 3];
+            Log::info($e->getMessage());
+            return response($response, 500);
+        }
+    }
+
+    
     public function updateStatus(Request $request, string $id)
     {
         try{
@@ -224,9 +310,42 @@ class UtilityController extends ApiController
     /**
      * Update the specified resource in storage.
      */
-    public function update(Request $request, WaterReading $waterReading)
+    public function update(Request $request, string $id)
     {
-        //
+        $validated = $request->validate([
+            'unit_id' => ['required', 'string', 'exists:units,id'],
+            'current_reading' => ['required', 'numeric', 'min:0'],
+            'previous_reading' => ['required', 'numeric', 'min:0'],
+        ]);
+
+        try {
+            $waterReading = WaterReading::with('property')->find($id);
+            if (!$waterReading) {
+                return $this->notFound('Water reading not found');
+            }
+
+            if ($waterReading->unit_id !== $validated['unit_id']) {
+                return $this->error('The unit does not match this water reading');
+            }
+
+            $unitsConsumed = $validated['current_reading'] - $validated['previous_reading'];
+            if ($unitsConsumed < 0) {
+                return $this->error('Current reading cannot be less than previous reading');
+            }
+
+            $waterReading->update([
+                'previous_reading' => $validated['previous_reading'],
+                'current_reading' => $validated['current_reading'],
+                'units_consumed' => $unitsConsumed,
+                'amount' => $unitsConsumed * ($waterReading->property->water_unit_cost ?? 0),
+            ]);
+
+            return $this->success($waterReading->fresh(), 'Water reading updated');
+        } catch (Exception $e) {
+            $response = ['error' => $e->getMessage(), 'code' => 3];
+            Log::info($e->getMessage());
+            return response($response, 500);
+        }
     }
 
     /**

@@ -11,7 +11,9 @@ use Illuminate\Support\Facades\Log;
 use App\Http\Controllers\Controller;
 use App\Http\Resources\LandlordResource;
 use App\Http\Resources\PropertyResource;
+use App\Http\Resources\TenantResource;
 use App\Http\Resources\UserResource;
+use App\Models\Tenancy;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Hash;
 use Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful;
@@ -24,10 +26,14 @@ class AuthController extends ApiController
         $id = UniqueIdGenerator::generate(['table' => 'users', 'length' => 6]);
         return response(['id'=>$id]);
     }
+    public function normalizeNullable(string $value) {
+        return in_array($value, ['null', '', 'undefined'], true) ? null : $value;
+    }
+
     public function landlords(Request $request)
     {
         try{
-        $searchTerm = $request->input('query') ?? null;
+        $term = $request->term ? $this->normalizeNullable($request->term ?? 'null') : null;
         $page = $request->input('page') ?? 1;
         $is_active = $request->input('is_active') ?? false;
         $perPage = 10;
@@ -39,16 +45,82 @@ class AuthController extends ApiController
         $items = User::with([
             'agent:id,email,name,number',
             'landlordProperties:id,name'
-        ])->where(['agent_id'=>$user->id, 'is_deleted'=>$is_active])
-        ->where(function ($query) use($searchTerm){
-            if(!is_null($searchTerm)){
-                $query->where('name', 'LIKE', "%{$searchTerm}%");
+        ])->where(['agent_id'=>$user->id, 'is_deleted'=>false])
+        ->where(function ($query) use($term){
+            if(!is_null($term)){
+                $query->where('name', 'LIKE', "%{$term}%");
             }
         })->paginate($perPage, ['*'], 'page', $page);
         return LandlordResource::collection($items)->response();
         }catch(Exception $e){
             $error = $e->getMessage();
             return $this->error($error);
+        }
+    }
+
+    public function recentLandlords(Request $request)
+    {
+        try {
+            $user = $request->user();
+            if ($user->role !== 'agent') {
+                return $this->unauthorized('You do not have permision to do so');
+            }
+
+            $items = User::with([
+                'agent:id,email,name,number',
+                'landlordProperties:id,name',
+            ])
+                ->where('agent_id', $user->id)
+                ->where('is_deleted', false)
+                ->orderByDesc('created_at')
+                ->limit(6)
+                ->get();
+
+            return LandlordResource::collection($items)->response();
+        } catch (Exception $e) {
+            return $this->error($e->getMessage());
+        }
+    }
+
+    public function tenants(Request $request)
+    {
+        try {
+            $user = $request->user();
+            $page = $request->input('page') ?? 1;
+            $propertyId = $request->input('property_id');
+            $term = $request->term
+                ? $this->normalizeNullable($request->term)
+                : null;
+            $perPage = 10;
+
+            $properties = $user->role === 'agent'
+                ? $user->agentProperties
+                : $user->landlordProperties;
+            $propertyIds = $properties->pluck('id');
+
+            $items = Tenancy::with([
+                'user' => function ($query) {
+                    $query->where('is_deleted', false);
+                },
+                'property:id,name',
+                'unit:id,name,rent',
+            ])
+                ->whereIn('property_id', $propertyIds)
+                ->when($propertyId, function ($query) use ($propertyId) {
+                    $query->where('property_id', $propertyId);
+                })
+                ->where('status', 'active')
+                ->whereHas('user', function ($query) use ($term) {
+                    $query->where('is_deleted', false)
+                        ->when($term, function ($userQuery) use ($term) {
+                            $userQuery->where('name', 'LIKE', "%{$term}%");
+                        });
+                })
+                ->paginate($perPage, ['*'], 'page', $page);
+
+            return TenantResource::collection($items)->response();
+        } catch (Exception $e) {
+            return $this->error($e->getMessage());
         }
     }
 
@@ -252,8 +324,38 @@ class AuthController extends ApiController
     /**
      * Remove the specified resource from storage.
      */
-    public function destroy(User $user)
+    public function destroy(Request $request, string $id)
     {
-        //
+        try {
+            $actor = $request->user();
+            $target = User::find($id);
+            if (!$target) {
+                return $this->notFound('User not found');
+            }
+
+            if ($target->role === 'tenant') {
+                $authorized = $actor->role === 'agent'
+                    || ($actor->role === 'landlord' && Tenancy::where('user_id', $target->id)
+                        ->where('status', 'active')
+                        ->whereIn('property_id', $actor->landlordProperties()->select('properties.id'))
+                        ->exists());
+
+                if (!$authorized) {
+                    return $this->unauthorized('You do not have permission to delete this tenant');
+                }
+            } elseif ($target->role === 'landlord') {
+                if ($actor->role !== 'agent' || $target->agent_id !== $actor->id) {
+                    return $this->unauthorized('Only the assigned agent can delete this landlord');
+                }
+            } else {
+                return $this->unauthorized('You do not have permission to delete this user');
+            }
+
+            $target->delete();
+
+            return $this->success(null, ucfirst($target->role) . ' deleted successfully');
+        } catch (Exception $e) {
+            return $this->error($e->getMessage());
+        }
     }
 }

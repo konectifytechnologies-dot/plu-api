@@ -9,85 +9,68 @@ use App\Models\MpesaResponse;
 use App\Models\User;
 use Exception;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 
 class MpesaController extends Controller
 {
-     public function addCallBacks(Request $request)
+    public function addCallBacks(Request $request)
     {
-        try{
-            $payload = json_decode($request->getContent());
-            if(!property_exists($payload, 'Body')){
-                return ['error'=>'no response received'];
-            }
-            $merchant_request_id = $payload->Body->stkCallback->MerchantRequestID;
-            $checkout_request_id = $payload->Body->stkCallback->CheckoutRequestID;
-            $result_desc = $payload->Body->stkCallback->ResultDesc;
-            $result_code = $payload->Body->stkCallback->ResultCode;
-            if($result_code != 0){
-                    //$res = $this->insertMpesaErrors($merchant_request_id, $checkout_request_id, $result_code, $result_desc);
-                    $res = MpesaError::create([
-                        'MerchantRequestID'=>$merchant_request_id,
-                        'CheckoutRequestID'=>$checkout_request_id,
-                        'ResultCode'=>$result_code,
-                        'ResultDescription'=>$result_desc       
-                    ]);
-                    return ['message'=>'added to errors', 'data'=>$res];
-            }
-            $checkout_request_id = $payload->Body->stkCallback->CheckoutRequestID;
-            Log::info('checkoutrequestid', ['id'=>$checkout_request_id]);
-            Log::info('payload', ['payload'=>$payload]);
-            $phonenumber = $payload->Body->stkCallback->CallbackMetadata->Item[4]->Value;
-            $number = $this->removeKenyanCountryCode($phonenumber);
-            $user = User::where('number', $number)->firstOrFail();
-            $add = MpesaCallBack::create([
-                'CheckoutRequestID'=>$checkout_request_id ?? null,
-                'user_id'=>$user->id ?? null,
-                'callback_json'=>$payload,
-            ]); 
+        $payload = $request->json()->all();
+        $callback = data_get($payload, 'Body.stkCallback');
 
-            
-            $amount = 0;
-            $mpesa_receipt_number = null;
-            $transaction_date = null;
-            $phonenumber = null;
-            
-            if(isset($payload->Body->stkCallback->CallbackMetadata)){
-                $amount = $payload->Body->stkCallback->CallbackMetadata->Item[0]->Value;
-                $mpesa_receipt_number = $payload->Body->stkCallback->CallbackMetadata->Item[1]->Value;
-                $transaction_date = $payload->Body->stkCallback->CallbackMetadata->Item[3]->Value;
-                $phonenumber = $payload->Body->stkCallback->CallbackMetadata->Item[4]->Value;
-            }
-                $data = [
-                    //'ResponseDescription' => $result_desc,
-                    //'ResponseCode' => $result_code,
-                    //'MerchantRequestID' => $merchant_request_id,
-                    //'CheckoutRequestID' => $checkout_request_id,
-                    'amount' => $amount,
-                    'MpesaReceiptNumber' => $mpesa_receipt_number,
-                    'TransactionDate' => $transaction_date,
-                    'PhoneNumber' => $phonenumber,
-                    'status'=>'paid'
-                ];
-                $stkPush = MpesaResponse::where([
-                                'MerchantRequestID'=>$merchant_request_id,
-                                'CheckoutRequestID'=>$checkout_request_id
-                            ])->first();
-                $stkPush->update($data);
-                /*$stkPush = MpesaResponse::where([
-                                'MerchantRequestID'=>$merchant_request_id,
-                                'CheckoutRequestID'=>$checkout_request_id
-                            ])->first();
-                if($stkPush){
-                    $stkPush->fill($data)->save();
-                } else { 
-                    MpesaResponse::create($data);
-                }*/
-        }catch(Exception $e){
-            $response = ['error'=>$e->getMessage(), 'code'=>3];
-            Log::info('error', $response);
-            return response ($response, 500);
+        if (!is_array($callback)
+            || empty($callback['MerchantRequestID'])
+            || empty($callback['CheckoutRequestID'])
+            || !array_key_exists('ResultCode', $callback)) {
+            return response()->json(['ResultCode' => 1, 'ResultDesc' => 'Invalid callback payload'], 400);
         }
+
+        $merchantRequestId = (string) $callback['MerchantRequestID'];
+        $checkoutRequestId = (string) $callback['CheckoutRequestID'];
+        $resultCode = (string) $callback['ResultCode'];
+        $resultDescription = (string) ($callback['ResultDesc'] ?? '');
+        $metadata = collect(data_get($callback, 'CallbackMetadata.Item', []))
+            ->filter(fn ($item) => isset($item['Name']))
+            ->mapWithKeys(fn ($item) => [$item['Name'] => $item['Value'] ?? null]);
+        $phone = isset($metadata['PhoneNumber']) ? (string) $metadata['PhoneNumber'] : null;
+        $user = $phone ? User::where('number', $this->removeKenyanCountryCode($phone))->first() : null;
+
+        try {
+            DB::transaction(function () use ($payload, $checkoutRequestId, $user, $merchantRequestId, $resultCode, $resultDescription, $metadata, $phone) {
+                MpesaCallBack::updateOrCreate(
+                    ['CheckoutRequestID' => $checkoutRequestId],
+                    ['user_id' => $user?->id, 'callback_json' => $payload]
+                );
+
+                $response = MpesaResponse::where('CheckoutRequestID', $checkoutRequestId)
+                    ->where('MerchantRequestID', $merchantRequestId)->first();
+
+                if (!$response) {
+                    Log::warning('Received M-Pesa callback with no matching STK request', [
+                        'MerchantRequestID' => $merchantRequestId,
+                        'CheckoutRequestID' => $checkoutRequestId,
+                    ]);
+                    return;
+                }
+
+                $response->update([
+                    'ResponseCode' => $resultCode,
+                    'ResponseDescription' => $resultDescription,
+                    'amount' => $metadata['Amount'] ?? $response->amount,
+                    'MpesaReceiptNumber' => $metadata['MpesaReceiptNumber'] ?? null,
+                    'TransactionDate' => $metadata['TransactionDate'] ?? null,
+                    'PhoneNumber' => $phone,
+                    'status' => $resultCode === '0' ? 'paid' : 'pending',
+                ]);
+            });
+        } catch (Exception $e) {
+            Log::error('Failed to persist M-Pesa callback', ['error' => $e->getMessage()]);
+            return response()->json(['ResultCode' => 1, 'ResultDesc' => 'Callback processing failed'], 500);
+        }
+
+        // Safaricom expects this acknowledgement after the callback is accepted.
+        return response()->json(['ResultCode' => 0, 'ResultDesc' => 'Accepted']);
     }
 
     public function removeKenyanCountryCode(?string $phone): ?string

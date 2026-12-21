@@ -25,23 +25,22 @@ class InvoiceService
                 ->lockForUpdate()
                 ->first();
 
-            // Increment counter
-            $property->invoice_counter += 1;
-            $property->save();
-
             // Generate initials
             $initials = $this->generateInitials($property->name);
 
-            // Pad number (001, 002, etc)
-            $number = str_pad($property->invoice_counter, 3, '0', STR_PAD_LEFT);
+            // Use a compact random suffix and retry if another invoice already uses it.
+            do {
+                $number = strtoupper(Str::random(5));
+                $invoiceNumber = "{$initials}-INV{$number}";
+            } while (Invoice::where('invoice_number', $invoiceNumber)->exists());
 
-            return "{$initials}-INV{$number}";
+            return $invoiceNumber;
         });
     }
 
     public function generateInitials(string $name): string
     {
-        $words = explode(' ', $name);
+        $words = preg_split('/\s+/', trim($name), -1, PREG_SPLIT_NO_EMPTY);
 
         $initials = collect($words)
             ->map(fn($word) => strtoupper(Str::substr($word, 0, 1)))
@@ -50,10 +49,10 @@ class InvoiceService
         return $initials;
     }
 
-    public function createInvoice(Property $property, Unit $unit, bool $isFirst)
+    public function createInvoice(Property $property, string $userid, Unit $unit, bool $isFirst)
     {
         $invoice = null;
-        DB::transaction(function () use ($property, &$invoice, $isFirst, $unit) {
+        DB::transaction(function () use ($property, &$invoice, $isFirst, $userid, $unit) {
             $invoiceNumber = $this->generate($property);
             $invoiceid = Str::ulid();
             $today = Carbon::today();
@@ -72,6 +71,7 @@ class InvoiceService
                 'due_date'=> $isFirst ? $today : $dueDate,
                 'created_at'=>now(),
                 'updated_at'=>now(),
+                'user_id'=>$userid
             ]);
             $date = Carbon::parse($dueDate);
             $invoiceItems = [];
@@ -129,7 +129,7 @@ class InvoiceService
                             }
                             $date = Carbon::parse($dueDate);
                             $invoicenumber =  $this->generate($tenancy->property);
-                            $invoiceurl = 'https://pludevelopers.co.ke/invoice/'.$invoiceid;
+                            $invoiceurl = 'https://app.pludevelopers.co.ke/invoice/'.$invoicenumber;
                             $invoiceArray[] = $factory->makeInvoice(
                                 $invoicenumber,
                                 $invoiceid,

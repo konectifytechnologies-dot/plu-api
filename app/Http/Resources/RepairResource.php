@@ -16,6 +16,8 @@ class RepairResource extends JsonResource
 
         return [
             'id'=>$this->id,
+            'unit_id'=>$this->unit_id,
+            'property_id'=>$this->property_id,
             'description'=>$this->description,
             'property'=>$this->property?->name,
             'unit'=>$this->unit?->name,
