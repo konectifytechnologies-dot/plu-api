@@ -1,6 +1,6 @@
 
 # Set the base image
-FROM php:8.2-fpm-alpine
+FROM php:8.4.27-cli-alpine
 
 # Install system dependencies
 RUN apk add --no-cache \

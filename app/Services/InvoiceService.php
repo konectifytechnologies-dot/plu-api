@@ -67,7 +67,7 @@ class InvoiceService
                 'unit_id'=>$unit->id,
                 'invoice_number'=>$invoiceNumber,
                 'status'=>'pending',
-                'invoice_url'=>'https://pludevelopers.co.ke/invoice/'.$invoiceid,
+                'invoice_url'=>'https://app.pludevelopers.co.ke/invoice/'.$invoiceNumber,
                 'due_date'=> $isFirst ? $today : $dueDate,
                 'created_at'=>now(),
                 'updated_at'=>now(),
